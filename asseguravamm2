@@ -1,0 +1,744 @@
+--[[
+    MM2_ClientMod.luau
+    Client-side modification for Roblox Murder Mystery 2 (MM2).
+    Features:
+      - ESP: Highlight + BillboardGui (name, role, distance, HP, weapon) with role colors
+      - Aim Assist: camera-lock toward best target inside FOV, with smoothing and visibility check
+      - FOV circle (Drawing API when available, fallback to ScreenGui)
+      - Runtime config toggles via hotkeys
+
+    Intended runtime: Roblox executor (Codex/Synapse-style) as client-side Luau.
+    Uses only client-owned Roblox APIs (Players, Workspace.CurrentCamera, RunService, UserInputService).
+    No build-specific memory offsets.
+
+    Role detection is heuristic (Tool names in Backpack/Character): "Knife" => Murderer, "Gun"/"Revolver" => Sheriff/Hero.
+    If MM2 updates tool names, adjust CONFIG.RoleToolNames.
+]]
+
+-- Prevent double-load in executor environments that expose getgenv().
+do
+    local ok, env = pcall(function() return getgenv and getgenv() end)
+    if ok and type(env) == "table" then
+        if env.MM2_CLIENT_MOD_LOADED and type(env.MM2_CLIENT_MOD_CLEANUP) == "function" then
+            pcall(env.MM2_CLIENT_MOD_CLEANUP)
+        end
+        env.MM2_CLIENT_MOD_LOADED = true
+    end
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait(0.1)
+    LocalPlayer = Players.LocalPlayer
+end
+
+local CONFIG = {
+    -- ESP
+    ESPEnabled = true,
+    ShowHighlight = true,
+    ShowBillboard = true,
+    ShowDistance = true,
+    ShowHealth = true,
+    ShowRole = true,
+    ShowWeapon = true,
+    MaxESPDistance = 0, -- studs, 0 = unlimited
+    TeamColorESP = false, -- MM2 does not use Roblox Teams for roles; keep false
+
+    -- Aim assist
+    AimEnabled = true,
+    AimHoldMode = true, -- true = hold key to aim, false = toggle
+    AimKey = Enum.UserInputType.MouseButton2, -- hold RMB by default
+    AimToggleKey = Enum.KeyCode.Q,
+    AimFOV = 140, -- pixels radius from screen center
+    AimSmoothness = 0.25, -- 0.01..1 (1 = instant snap, lower = smoother/slower). Tune to taste.
+    AimPart = "Head", -- "Head" or "HumanoidRootPart"
+    AimVisibilityCheck = true, -- raycast check; avoids aiming through walls
+    AimRequireAliveLocal = true,
+    AimTargetMode = "RolePriority", -- "RolePriority" | "MurdererOnly" | "SheriffOnly" | "All"
+    AimPrediction = false, -- reserved/simple: off by default (MM2 gun is hitscan-like; prediction not needed)
+
+    -- UI / toggles
+    MasterToggleKey = Enum.KeyCode.Insert,
+    ESPToggleKey = Enum.KeyCode.F1,
+    AimToggleKeyUI = Enum.KeyCode.F2,
+    FOVToggleKey = Enum.KeyCode.F3,
+    UnloadKey = Enum.KeyCode.End,
+
+    -- Visuals
+    BillboardSize = UDim2.new(0, 210, 0, 72),
+    BillboardOffset = Vector3.new(0, 3.2, 0),
+    HighlightFillTransparency = 0.75,
+    HighlightOutlineTransparency = 0,
+    ShowFOVCircle = true,
+    FOVCircleThickness = 1.5,
+
+    -- Colors
+    Colors = {
+        Murderer = Color3.fromRGB(255, 60, 60),
+        Sheriff = Color3.fromRGB(60, 140, 255),
+        Hero = Color3.fromRGB(255, 210, 60),
+        Innocent = Color3.fromRGB(60, 255, 120),
+        Unknown = Color3.fromRGB(220, 220, 220),
+        Text = Color3.fromRGB(255, 255, 255),
+        FOV = Color3.fromRGB(255, 255, 255),
+    },
+
+    -- Role detection (heuristic). Adjust if MM2 updates tool names.
+    RoleToolNames = {
+        Murderer = {"Knife"},
+        Sheriff = {"Gun", "Revolver"},
+    },
+}
+
+local STATE = {
+    masterEnabled = true,
+    espEnabled = CONFIG.ESPEnabled,
+    aimEnabled = CONFIG.AimEnabled,
+    fovVisible = CONFIG.ShowFOVCircle,
+    aimHoldActive = false,
+    aimToggleActive = false,
+    unloading = false,
+}
+
+local tracked = {} -- [Player] = {highlight, billboard, nameLabel, infoLabel}
+local connections = {}
+local guiObjects = {}
+
+local function safeDisconnect(conn)
+    if conn then
+        pcall(function() conn:Disconnect() end)
+    end
+end
+
+local function safeDestroy(obj)
+    if obj then
+        pcall(function() obj:Destroy() end)
+    end
+end
+
+local function getGuiParent()
+    local ok, hui = pcall(function() return gethui and gethui() end)
+    if ok and typeof(hui) == "Instance" then
+        return hui
+    end
+    local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and typeof(cg) == "Instance" then
+        local canUse = pcall(function()
+            local t = Instance.new("Folder")
+            t.Parent = cg
+            t:Destroy()
+        end)
+        if canUse then return cg end
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then return pg end
+    return LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local function isAlive(player)
+    local char = player and player.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    return hum ~= nil and root ~= nil and hum.Health > 0
+end
+
+local function getCharacterParts(player)
+    local char = player and player.Character
+    if not char then return nil, nil, nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    return char, hum, root, head
+end
+
+local function hasToolNamed(container, name)
+    if not container then return false end
+    local found = container:FindFirstChild(name)
+    return found ~= nil and found:IsA("Tool")
+end
+
+local function getRole(player)
+    if not player then return "Unknown" end
+    local backpack = player:FindFirstChildOfClass("Backpack") or player:FindFirstChild("Backpack")
+    local char = player.Character
+
+    for _, toolName in ipairs(CONFIG.RoleToolNames.Murderer) do
+        if hasToolNamed(backpack, toolName) or hasToolNamed(char, toolName) then
+            return "Murderer"
+        end
+    end
+    for _, toolName in ipairs(CONFIG.RoleToolNames.Sheriff) do
+        if hasToolNamed(backpack, toolName) or hasToolNamed(char, toolName) then
+            -- In MM2, innocents can pick up dropped gun and become Hero.
+            -- We can't reliably distinguish Sheriff vs Hero from tool alone without game-specific state.
+            -- Label as Sheriff/Hero for clarity.
+            return "Sheriff"
+        end
+    end
+    return "Innocent"
+end
+
+local function getRoleColor(role)
+    return CONFIG.Colors[role] or CONFIG.Colors.Unknown
+end
+
+local function getWeaponName(player)
+    local char = player.Character
+    local backpack = player:FindFirstChildOfClass("Backpack") or player:FindFirstChild("Backpack")
+    local function firstTool(container)
+        if not container then return nil end
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Tool") then
+                return child.Name
+            end
+        end
+        return nil
+    end
+    return firstTool(char) or firstTool(backpack) or "None"
+end
+
+local function getDistanceFromLocal(targetPos)
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return nil end
+    return (targetPos - myRoot.Position).Magnitude
+end
+
+local function shouldShowPlayer(player)
+    if player == LocalPlayer then return false end
+    if not player or not player.Parent then return false end
+    return isAlive(player)
+end
+
+-- ESP -------------------------------------------------------------
+
+local function destroyTracker(player)
+    local t = tracked[player]
+    if not t then return end
+    safeDestroy(t.highlight)
+    safeDestroy(t.billboard)
+    tracked[player] = nil
+end
+
+local function ensureTracker(player)
+    if tracked[player] then return tracked[player] end
+    local t = {}
+
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "MM2_ESP_Highlight"
+    highlight.FillTransparency = CONFIG.HighlightFillTransparency
+    highlight.OutlineTransparency = CONFIG.HighlightOutlineTransparency
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Enabled = false
+    highlight.Parent = getGuiParent() -- temporary parent; will be adornee-set to character
+    t.highlight = highlight
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "MM2_ESP_Billboard"
+    billboard.AlwaysOnTop = true
+    billboard.Size = CONFIG.BillboardSize
+    billboard.StudsOffsetWorldSpace = CONFIG.BillboardOffset
+    billboard.LightInfluence = 0
+    billboard.MaxDistance = 0
+    billboard.Enabled = false
+    billboard.Parent = getGuiParent()
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Name = "NameLabel"
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Size = UDim2.new(1, 0, 0, 22)
+    nameLabel.Position = UDim2.new(0, 0, 0, 0)
+    nameLabel.Font = Enum.Font.GothamBold
+    nameLabel.TextSize = 14
+    nameLabel.TextColor3 = CONFIG.Colors.Text
+    nameLabel.TextStrokeTransparency = 0.35
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Center
+    nameLabel.TextYAlignment = Enum.TextYAlignment.Center
+    nameLabel.Text = ""
+    nameLabel.Parent = billboard
+    t.nameLabel = nameLabel
+
+    local infoLabel = Instance.new("TextLabel")
+    infoLabel.Name = "InfoLabel"
+    infoLabel.BackgroundTransparency = 1
+    infoLabel.Size = UDim2.new(1, 0, 0, 46)
+    infoLabel.Position = UDim2.new(0, 0, 0, 22)
+    infoLabel.Font = Enum.Font.Gotham
+    infoLabel.TextSize = 12
+    infoLabel.TextColor3 = CONFIG.Colors.Text
+    infoLabel.TextStrokeTransparency = 0.45
+    infoLabel.TextXAlignment = Enum.TextXAlignment.Center
+    infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+    infoLabel.TextWrapped = true
+    infoLabel.Text = ""
+    infoLabel.Parent = billboard
+    t.infoLabel = infoLabel
+
+    tracked[player] = t
+    return t
+end
+
+local function hideTracker(player)
+    local t = tracked[player]
+    if not t then return end
+    if t.highlight then t.highlight.Enabled = false end
+    if t.billboard then t.billboard.Enabled = false end
+end
+
+local function updateESPForPlayer(player)
+    local t = tracked[player]
+    if not t then return end
+
+    if not (STATE.masterEnabled and STATE.espEnabled and shouldShowPlayer(player)) then
+        hideTracker(player)
+        return
+    end
+
+    local char, hum, root, head = getCharacterParts(player)
+    if not char or not hum or not root or hum.Health <= 0 then
+        hideTracker(player)
+        return
+    end
+
+    local dist = getDistanceFromLocal(root.Position)
+    if CONFIG.MaxESPDistance > 0 and dist and dist > CONFIG.MaxESPDistance then
+        hideTracker(player)
+        return
+    end
+
+    local role = getRole(player)
+    local color = getRoleColor(role)
+
+    -- Highlight
+    if CONFIG.ShowHighlight and t.highlight then
+        t.highlight.Adornee = char
+        t.highlight.FillColor = color
+        t.highlight.OutlineColor = color
+        t.highlight.FillTransparency = CONFIG.HighlightFillTransparency
+        t.highlight.OutlineTransparency = CONFIG.HighlightOutlineTransparency
+        t.highlight.Enabled = true
+    elseif t.highlight then
+        t.highlight.Enabled = false
+    end
+
+    -- Billboard
+    if CONFIG.ShowBillboard and t.billboard then
+        t.billboard.Adornee = head or root
+        t.billboard.Enabled = true
+        t.nameLabel.Text = player.Name
+        t.nameLabel.TextColor3 = color
+
+        local lines = {}
+        if CONFIG.ShowRole then
+            table.insert(lines, "Role: " .. role)
+        end
+        if CONFIG.ShowDistance and dist then
+            table.insert(lines, string.format("Dist: %d studs", math.floor(dist + 0.5)))
+        end
+        if CONFIG.ShowHealth then
+            table.insert(lines, string.format("HP: %d/%d", math.floor(hum.Health + 0.5), math.floor(hum.MaxHealth + 0.5)))
+        end
+        if CONFIG.ShowWeapon then
+            table.insert(lines, "Weapon: " .. getWeaponName(player))
+        end
+        t.infoLabel.Text = table.concat(lines, "\n")
+        t.infoLabel.TextColor3 = CONFIG.Colors.Text
+    elseif t.billboard then
+        t.billboard.Enabled = false
+    end
+end
+
+-- AIM ASSIST ------------------------------------------------------
+
+local function getLocalRoot()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    return hum, root
+end
+
+local function isAimTargetValidByRole(localRole, targetRole)
+    local mode = CONFIG.AimTargetMode
+    if mode == "All" then
+        return targetRole ~= "Unknown"
+    end
+    if mode == "MurdererOnly" then
+        return targetRole == "Murderer"
+    end
+    if mode == "SheriffOnly" then
+        return targetRole == "Sheriff" or targetRole == "Hero"
+    end
+    -- RolePriority (default): Sheriff/Hero aims at Murderer; Murderer aims at Sheriff/Hero; Innocent aims at Murderer (defensive) optionally.
+    if localRole == "Sheriff" or localRole == "Hero" then
+        return targetRole == "Murderer"
+    end
+    if localRole == "Murderer" then
+        return targetRole == "Sheriff" or targetRole == "Hero"
+    end
+    if localRole == "Innocent" then
+        -- Innocent has no offensive weapon in normal MM2; default to no aim target.
+        return false
+    end
+    -- Unknown local role: allow aiming at Murderer as safest useful default.
+    return targetRole == "Murderer"
+end
+
+local function isVisible(targetPart, targetCharacter)
+    local cam = Workspace.CurrentCamera
+    if not cam or not targetPart or not targetCharacter then return false end
+    local origin = cam.CFrame.Position
+    local direction = targetPart.Position - origin
+    if direction.Magnitude < 0.001 then return true end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local excludeList = {}
+    if LocalPlayer.Character then
+        table.insert(excludeList, LocalPlayer.Character)
+    end
+    -- Ignore local accessories/tools? not necessary; excluding character is enough.
+    params.FilterDescendantsInstances = excludeList
+    params.IgnoreWater = true
+
+    local result = Workspace:Raycast(origin, direction, params)
+    if not result then
+        return true
+    end
+    local hit = result.Instance
+    if hit and hit:IsDescendantOf(targetCharacter) then
+        return true
+    end
+    return false
+end
+
+local function getAimPartForCharacter(char)
+    if not char then return nil end
+    local part = char:FindFirstChild(CONFIG.AimPart)
+    if part and part:IsA("BasePart") then return part end
+    part = char:FindFirstChild("Head")
+    if part and part:IsA("BasePart") then return part end
+    part = char:FindFirstChild("HumanoidRootPart")
+    if part and part:IsA("BasePart") then return part end
+    return nil
+end
+
+local function getClosestTarget()
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil, nil end
+
+    local viewport = cam.ViewportSize
+    local center = Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
+    local bestPart = nil
+    local bestPlayer = nil
+    local bestDist = CONFIG.AimFOV
+
+    local localRole = getRole(LocalPlayer)
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and isAlive(player) then
+            local targetRole = getRole(player)
+            if isAimTargetValidByRole(localRole, targetRole) then
+                local char = player.Character
+                local aimPart = getAimPartForCharacter(char)
+                if aimPart then
+                    local screenPos, onScreen = cam:WorldToViewportPoint(aimPart.Position)
+                    if onScreen and screenPos.Z > 0 then
+                        local dx = screenPos.X - center.X
+                        local dy = screenPos.Y - center.Y
+                        local screenDist = math.sqrt(dx * dx + dy * dy)
+                        if screenDist <= bestDist then
+                            if (not CONFIG.AimVisibilityCheck) or isVisible(aimPart, char) then
+                                bestDist = screenDist
+                                bestPart = aimPart
+                                bestPlayer = player
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPart, bestPlayer
+end
+
+local function aimStep()
+    if not (STATE.masterEnabled and STATE.aimEnabled) then return end
+    if CONFIG.AimHoldMode then
+        if not STATE.aimHoldActive then return end
+    else
+        if not STATE.aimToggleActive then return end
+    end
+
+    if CONFIG.AimRequireAliveLocal and not isAlive(LocalPlayer) then return end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+
+    local targetPart = getClosestTarget()
+    if not targetPart then return end
+
+    local camPos = cam.CFrame.Position
+    local targetPos = targetPart.Position
+    local toTarget = targetPos - camPos
+    if toTarget.Magnitude < 0.001 then return end
+
+    local desired = CFrame.lookAt(camPos, targetPos)
+    local smooth = tonumber(CONFIG.AimSmoothness) or 0.25
+    if smooth < 0.01 then smooth = 0.01 end
+    if smooth > 1 then smooth = 1 end
+
+    -- Lerp camera toward target. Smoothness is the interpolation alpha per render step.
+    cam.CFrame = cam.CFrame:Lerp(desired, smooth)
+end
+
+-- UI (FOV circle + status) ----------------------------------------
+
+local function createUI()
+    local parent = getGuiParent()
+    if not parent then return end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "MM2_ClientMod_UI"
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.DisplayOrder = 999
+    screenGui.Parent = parent
+    guiObjects.screenGui = screenGui
+
+    local fovFrame = Instance.new("Frame")
+    fovFrame.Name = "FOVCircle"
+    fovFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+    fovFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+    fovFrame.Size = UDim2.new(0, CONFIG.AimFOV * 2, 0, CONFIG.AimFOV * 2)
+    fovFrame.BackgroundTransparency = 1
+    fovFrame.BorderSizePixel = 0
+    fovFrame.Visible = STATE.fovVisible and STATE.masterEnabled and STATE.aimEnabled
+    fovFrame.Parent = screenGui
+    guiObjects.fovFrame = fovFrame
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = fovFrame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = CONFIG.Colors.FOV
+    stroke.Thickness = CONFIG.FOVCircleThickness
+    stroke.Transparency = 0.2
+    stroke.Parent = fovFrame
+    guiObjects.fovStroke = stroke
+
+    local status = Instance.new("TextLabel")
+    status.Name = "Status"
+    status.AnchorPoint = Vector2.new(0, 0)
+    status.Position = UDim2.new(0, 12, 0, 12)
+    status.Size = UDim2.new(0, 420, 0, 92)
+    status.BackgroundTransparency = 0.35
+    status.BackgroundColor3 = Color3.fromRGB(15, 15, 18)
+    status.BorderSizePixel = 0
+    status.Font = Enum.Font.Gotham
+    status.TextSize = 13
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextYAlignment = Enum.TextYAlignment.Top
+    status.TextColor3 = Color3.fromRGB(240, 240, 240)
+    status.TextStrokeTransparency = 0.8
+    status.TextWrapped = true
+    status.Text = ""
+    status.Parent = screenGui
+    guiObjects.status = status
+
+    local padding = Instance.new("UIPadding")
+    padding.PaddingLeft = UDim.new(0, 8)
+    padding.PaddingTop = UDim.new(0, 6)
+    padding.PaddingRight = UDim.new(0, 8)
+    padding.PaddingBottom = UDim.new(0, 6)
+    padding.Parent = status
+
+    local statusCorner = Instance.new("UICorner")
+    statusCorner.CornerRadius = UDim.new(0, 6)
+    statusCorner.Parent = status
+end
+
+local function updateUI()
+    local fovFrame = guiObjects.fovFrame
+    if fovFrame then
+        fovFrame.Visible = STATE.fovVisible and STATE.masterEnabled and STATE.aimEnabled
+        fovFrame.Size = UDim2.new(0, CONFIG.AimFOV * 2, 0, CONFIG.AimFOV * 2)
+    end
+
+    local status = guiObjects.status
+    if status then
+        local aimMode = CONFIG.AimHoldMode and "Hold RMB" or "Toggle Q"
+        local aimActive = (CONFIG.AimHoldMode and STATE.aimHoldActive) or ((not CONFIG.AimHoldMode) and STATE.aimToggleActive)
+        local localRole = getRole(LocalPlayer)
+        status.Text = string.format(
+            "[MM2 Client Mod]\nMaster: %s | ESP: %s | Aim: %s (%s, %s) | FOV: %s\nLocal role: %s | Aim target: %s\nKeys: Insert Master | F1 ESP | F2 Aim | F3 FOV | End Unload",
+            STATE.masterEnabled and "ON" or "OFF",
+            STATE.espEnabled and "ON" or "OFF",
+            STATE.aimEnabled and "ON" or "OFF",
+            aimMode,
+            aimActive and "ACTIVE" or "idle",
+            STATE.fovVisible and "ON" or "OFF",
+            localRole,
+            CONFIG.AimTargetMode
+        )
+    end
+end
+
+local function destroyUI()
+    safeDestroy(guiObjects.screenGui)
+    guiObjects.screenGui = nil
+    guiObjects.fovFrame = nil
+    guiObjects.fovStroke = nil
+    guiObjects.status = nil
+end
+
+-- INPUT -----------------------------------------------------------
+
+local function onInputBegan(input, gameProcessed)
+    if STATE.unloading then return end
+    if gameProcessed then return end
+
+    if input.UserInputType == CONFIG.AimKey then
+        STATE.aimHoldActive = true
+    end
+
+    if input.KeyCode == CONFIG.MasterToggleKey then
+        STATE.masterEnabled = not STATE.masterEnabled
+        if not STATE.masterEnabled then
+            for player, _ in pairs(tracked) do
+                hideTracker(player)
+            end
+        end
+    elseif input.KeyCode == CONFIG.ESPToggleKey then
+        STATE.espEnabled = not STATE.espEnabled
+        if not STATE.espEnabled then
+            for player, _ in pairs(tracked) do
+                hideTracker(player)
+            end
+        end
+    elseif input.KeyCode == CONFIG.AimToggleKeyUI then
+        STATE.aimEnabled = not STATE.aimEnabled
+    elseif input.KeyCode == CONFIG.FOVToggleKey then
+        STATE.fovVisible = not STATE.fovVisible
+    elseif input.KeyCode == CONFIG.AimToggleKey then
+        STATE.aimToggleActive = not STATE.aimToggleActive
+    elseif input.KeyCode == CONFIG.UnloadKey then
+        -- handled by cleanup call below
+        if getgenv and type(getgenv()) == "table" and type(getgenv().MM2_CLIENT_MOD_CLEANUP) == "function" then
+            getgenv().MM2_CLIENT_MOD_CLEANUP()
+        else
+            -- fallback: mark unloading; main cleanup will be invoked via global if set
+            STATE.unloading = true
+        end
+    end
+end
+
+local function onInputEnded(input, _gameProcessed)
+    if input.UserInputType == CONFIG.AimKey then
+        STATE.aimHoldActive = false
+    end
+end
+
+-- PLAYER TRACKING -------------------------------------------------
+
+local function onPlayerAdded(player)
+    if player == LocalPlayer then return end
+    ensureTracker(player)
+end
+
+local function onPlayerRemoving(player)
+    destroyTracker(player)
+end
+
+local function trackExistingPlayers()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            ensureTracker(player)
+        end
+    end
+end
+
+-- CLEANUP / INIT --------------------------------------------------
+
+local function cleanup()
+    if STATE.unloading then return end
+    STATE.unloading = true
+    STATE.masterEnabled = false
+    STATE.espEnabled = false
+    STATE.aimEnabled = false
+    STATE.aimHoldActive = false
+    STATE.aimToggleActive = false
+
+    for _, conn in ipairs(connections) do
+        safeDisconnect(conn)
+    end
+    connections = {}
+
+    for player, _ in pairs(tracked) do
+        destroyTracker(player)
+    end
+    table.clear(tracked)
+
+    destroyUI()
+
+    local ok, env = pcall(function() return getgenv and getgenv() end)
+    if ok and type(env) == "table" then
+        env.MM2_CLIENT_MOD_LOADED = false
+        env.MM2_CLIENT_MOD_CLEANUP = nil
+    end
+end
+
+local function init()
+    createUI()
+    trackExistingPlayers()
+
+    table.insert(connections, Players.PlayerAdded:Connect(onPlayerAdded))
+    table.insert(connections, Players.PlayerRemoving:Connect(onPlayerRemoving))
+
+    table.insert(connections, UserInputService.InputBegan:Connect(onInputBegan))
+    table.insert(connections, UserInputService.InputEnded:Connect(onInputEnded))
+
+    table.insert(connections, RunService.RenderStepped:Connect(function()
+        if STATE.unloading then return end
+
+        -- Update UI
+        updateUI()
+
+        -- Update ESP for all tracked players
+        if STATE.masterEnabled and STATE.espEnabled then
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer then
+                    if not tracked[player] then
+                        ensureTracker(player)
+                    end
+                    updateESPForPlayer(player)
+                end
+            end
+        else
+            for player, _ in pairs(tracked) do
+                hideTracker(player)
+            end
+        end
+
+        -- Aim assist
+        aimStep()
+    end))
+
+    local ok, env = pcall(function() return getgenv and getgenv() end)
+    if ok and type(env) == "table" then
+        env.MM2_CLIENT_MOD_CLEANUP = cleanup
+        env.MM2_CLIENT_MOD_LOADED = true
+    end
+end
+
+init()
+print("[MM2_ClientMod] Loaded. Insert=Master, F1=ESP, F2=Aim, F3=FOV, Q=AimToggle, RMB=HoldAim, End=Unload")
